@@ -1140,6 +1140,9 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
         const PredicateTree* prune_tree = SegmentMetadataFilter::filter_tree(split_read_options);
 
         bool use_prepared_split = false;
+        // The state a prepared split opened before it left the tablet to the CLASSIC split: its segments are open and
+        // their index pages warming, so the CLASSIC split below reuses it instead of opening them again.
+        PreparedTabletReadStatePtr fallback_state;
         if (_could_split_physically && read_params.enable_prepared_physical_split_scan) {
             use_prepared_split = true;
             auto prepared_tablet_read_state = std::make_shared<PreparedTabletReadState>();
@@ -1166,6 +1169,7 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             }
             // Fall through to the CLASSIC split below.
             _stats.lake_prepared_split_classic_tablets++;
+            fallback_state = std::move(prepared_tablet_read_state);
         }
 
         // lake_scan_parallel_segment_open: open the segments of every rowset at once before the splitter loads
@@ -1183,12 +1187,18 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             (share_classic_segments || prune_tree != nullptr) &&
             std::all_of(_rowsets.begin(), _rowsets.end(),
                         [](const RowsetPtr& rowset) { return rowset->can_hold_segments(); })) {
-            opened_state = std::make_shared<PreparedTabletReadState>();
+            const bool reuse_fallback_state = fallback_state != nullptr;
             OlapReaderStatistics prepare_stats;
             // Keep reads already performed even if a later preparation step fails.
             DeferOp record_prepare_stats([&] { record_tablet_prepare_stats(prepare_stats); });
             SCOPED_RAW_TIMER(&_stats.lake_prepared_tablet_prepare_ns);
-            auto st = build_prepared_tablet_read_state(read_params, opened_state.get(), &prepare_stats, prune_tree);
+            Status st;
+            if (reuse_fallback_state) {
+                opened_state = std::move(fallback_state);
+            } else {
+                opened_state = std::make_shared<PreparedTabletReadState>();
+                st = build_prepared_tablet_read_state(read_params, opened_state.get(), &prepare_stats, prune_tree);
+            }
             for (size_t i = 0; st.ok() && i < opened_state->rowsets.size(); ++i) {
                 st = opened_state->rowsets[i]->set_segments_for_split(opened_state->rowset_segments[i]);
             }
@@ -1209,7 +1219,7 @@ Status TabletReader::open(const TabletReaderParams& read_params) {
             }
             // lake_scan_warm_index: the splits share these segments, and the state keeps the warm handles until the
             // last split that holds it is done.
-            if (classic_state != nullptr &&
+            if (classic_state != nullptr && !reuse_fallback_state &&
                 should_warm_index_pages(read_params.reader_type, read_params.lake_io_opts)) {
                 warm_index_pages(classic_state.get(), read_params, split_read_options, split_io_opts);
             }
@@ -1722,6 +1732,8 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
     int64_t num_rowsets = 0;
     // Rows of the segments their zone maps exclude, which no split reports.
     int64_t zone_map_filtered_rows = 0;
+    // Whether a reached segment is shared with other tablets and read only within this tablet's range.
+    bool tablet_range_clipped = false;
     for (size_t rowset_idx = 0; rowset_idx < prepared_tablet_read_state->rowsets.size(); ++rowset_idx) {
         const auto& rowset = prepared_tablet_read_state->rowsets[rowset_idx];
         if (rowset == nullptr) {
@@ -1760,6 +1772,7 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
             if (coarse_scan_range.span_size() == 0) {
                 continue;
             }
+            tablet_range_clipped |= segment_read_options.tablet_range.has_value();
             coarse_rows += coarse_scan_range.span_size();
             coarse_segments.push_back({rowset_idx, segment_idx, std::move(coarse_scan_range)});
         }
@@ -1771,8 +1784,10 @@ Status TabletReader::build_initial_coarse_split_tasks(const TabletReaderParams& 
     // segment iterator. When the segments average less than one split of rows, that per-segment floor multiplies the
     // morsels of the CLASSIC split, which cuts the same rows across segments, without making the scan any more
     // parallel: a short query on a hot tablet then loses throughput under concurrency. Leave such a tablet to the
-    // CLASSIC split, whose read counts the zone-map filtered rows itself.
-    *use_prepared_split = coarse_rows >= coarse_segments.size() * static_cast<size_t>(split_rows);
+    // CLASSIC split, whose read counts the zone-map filtered rows itself. Not a tablet that reads shared segments within
+    // its range, though: the CLASSIC split cuts the whole shared segments, so it would make more morsels, not fewer.
+    *use_prepared_split =
+            tablet_range_clipped || coarse_rows >= coarse_segments.size() * static_cast<size_t>(split_rows);
     if (!*use_prepared_split) {
         return Status::OK();
     }

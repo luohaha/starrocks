@@ -3402,6 +3402,68 @@ private:
     ConfigResetGuard<bool> _warm_guard;
 };
 
+// A tablet the prepared split leaves to the CLASSIC split hands the CLASSIC split the state it already opened: with
+// parallel segment open on, the tablet's segments are opened once, not once per split kind, and the CLASSIC splits
+// still read every row.
+TEST_F(LakeTabletReaderSpit, test_prepared_split_fallback_reuses_opened_segments) {
+    ParallelSegmentOpenScope scope(/*scheduler=*/true, /*parallel_open=*/true);
+    std::vector<int> keys{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
+    std::vector<int> vals{2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44};
+    VersionedTablet tablet(_tablet_mgr.get(), _tablet_metadata);
+    const int rows_per_segment = build_split_test_tablet(tablet, _schema, _tablet_metadata, keys, vals);
+    _tablet_metadata->set_version(2);
+    CHECK_OK(_tablet_mgr->put_tablet_metadata(*_tablet_metadata));
+
+    TInternalScanRange internal_scan_range;
+    internal_scan_range.__set_tablet_id(_tablet_metadata->id());
+    internal_scan_range.__set_version(std::to_string(_tablet_metadata->version()));
+    TScanRange scan_range;
+    scan_range.__set_internal_scan_range(internal_scan_range);
+
+    auto seed = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema, /*need_split=*/true,
+                                               /*could_split_physically=*/true);
+    auto params = generate_tablet_reader_params(&scan_range);
+    params.enable_prepared_physical_split_scan = true;
+    // More rows per split than a 22-row segment holds: the tablet falls back to the CLASSIC split.
+    params.splitted_scan_rows = 30;
+    ASSERT_OK(seed->prepare());
+    ASSERT_OK(seed->open(params));
+    EXPECT_EQ(1, seed->stats().lake_prepared_split_classic_tablets);
+    // Both split kinds count the segments of the state they build: 4 means the CLASSIC split built none of its own.
+    EXPECT_EQ(4, seed->stats().lake_prepared_tablet_segments);
+
+    std::vector<pipeline::ScanSplitContextPtr> split_tasks;
+    seed->get_split_tasks(&split_tasks);
+    ASSERT_GT(split_tasks.size(), 0u);
+    size_t rows = 0;
+    for (auto& task : split_tasks) {
+        auto* ctx = dynamic_cast<pipeline::LakeSplitContext*>(task.get());
+        ASSERT_NE(nullptr, ctx);
+        EXPECT_FALSE(ctx->is_prepared_physical_split());
+        EXPECT_NE(nullptr, ctx->classic_tablet_read_state) << "CLASSIC splits share the reused state";
+        auto child = std::make_shared<TabletReader>(_tablet_mgr.get(), _tablet_metadata, *_schema,
+                                                    /*need_split=*/false, /*could_split_physically=*/true);
+        auto child_params = generate_tablet_reader_params(&scan_range);
+        child_params.rowid_range_option = ctx->rowid_range;
+        child_params.classic_tablet_read_state = ctx->classic_tablet_read_state;
+        ASSERT_OK(child->prepare());
+        ASSERT_OK(child->open(child_params));
+        auto chunk = ChunkFactory::new_chunk(*_schema, 1024);
+        while (true) {
+            chunk->reset();
+            auto st = child->get_next(chunk.get());
+            if (st.is_end_of_file()) {
+                break;
+            }
+            ASSERT_OK(st);
+            rows += chunk->num_rows();
+        }
+        child->close();
+    }
+    EXPECT_EQ(static_cast<size_t>(4 * rows_per_segment), rows);
+    seed->close();
+}
+
 // Plans a prepared physical split; returns its (rowset, segment, rows) splits.
 using PreparedSplit = std::tuple<size_t, size_t, int64_t>;
 
